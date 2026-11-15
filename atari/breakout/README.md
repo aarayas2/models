@@ -238,34 +238,12 @@ generate_weights.py
 instal python and pytroch tell me how to run this the goal is to see it run breakout game plus the weight
 ```
 
-### Prompt 7 — Fixing MinAtar `random_seed` TypeError (Turn 7)
-```text
-getting following error if there is a fix please provide entire python file:
-
-python evaluate.py --render-episode --save-gif breakout_episode.gif
-Traceback (most recent call last):
-  File "D:\github\models\atari\breakout\evaluate.py", line 327, in <module>
-    main()
-  File "D:\github\models\atari\breakout\evaluate.py", line 321, in main
-    run_render_episode(weights, save_gif_path=args.save_gif, seed=args.seed, max_steps=args.max_steps)
-  File "D:\github\models\atari\breakout\evaluate.py", line 177, in run_render_episode
-    env = make_env(sticky_action_prob=0.1, seed=seed)
-  File "D:\github\models\atari\breakout\evaluate.py", line 114, in make_env
-    env = Environment("breakout", sticky_action_prob=sticky_action_prob, random_seed=seed)
-TypeError: Environment.__init__() got an unexpected keyword argument 'random_seed'
-```
-
-### Prompt 8 — Improving Gameplay Longevity (Turn 8)
+### Prompt 7 — Improving Gameplay Longevity (Turn 8)
 ```text
  it still does not play the entire game can you help make it play entire game
 
 following is command used:
 python evaluate.py --render-episode --save-gif breakout_episode.gif
-```
-
-### Prompt 9 — Debugging the Regression in `breakout_policy.py` (Turn 9)
-```text
-It seem to gotten worst mind double check I have update breakout_policy.py to your previous comment
 ```
 
 ---
