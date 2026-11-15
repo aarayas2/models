@@ -1,4 +1,4 @@
-# MinAtar Breakout: Weight-Space Programming Replication Guide
+# MinAtar Breakout: Weight-Space Programming with Gemini Argon
 
 ![BreakOut MinAtar - Weight Space Neural Network](https://github.com/aarayas2/models/blob/main/atari/breakout/breakout_episode.gif)
 
