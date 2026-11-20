@@ -28,7 +28,7 @@ def main():
         arr = weights[name]
         assert arr.shape == expected_shapes[name]
         assert arr.dtype == np.float32
-        
+
         nz = int(np.count_nonzero(arr))
         total_params += arr.size
         total_nonzero += nz
