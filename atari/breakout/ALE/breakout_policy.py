@@ -67,6 +67,7 @@ def _project_reflected_landing_x(
     vx: float,
     vy: float,
     paddle_row: float = 14.5,
+    max_slope: float = 3.0,
 ) -> float:
     """
     Project the ball's exact wall-reflected landing X at the paddle impact row.
@@ -76,8 +77,8 @@ def _project_reflected_landing_x(
         return bx_f
 
     slope = vx / vy
-    if abs(slope) > 3.0:
-        return bx_f
+    if abs(slope) > max_slope:
+        slope = float(np.clip(slope, -max_slope, max_slope))
 
     raw_x = bx_f + slope * (paddle_row - by_f)
     # Triangle-wave reflection on [0.0, 15.0] (period = 30.0)
@@ -88,13 +89,10 @@ def _project_reflected_landing_x(
 def preprocess_obs(rgb_obs: np.ndarray, prev_state: dict = None):
     """
     Convert raw ALE RGB observation (210, 160, 3) into flattened (1024,) float32 vector.
-    v10 Upgrades (built directly on v8b's 71.83 mean / 396 max weights):
-      1. Quantized vy ~= 0 Hold: When descending and a quantized frame has 0 <= vy <= 0.15
-         with no direction reversal, holds last_target_x instead of snapping back to bx_f.
-         Eliminates the frame-by-frame ping-pong oscillation (Steps 77-95 in v8b).
-      2. 2-Step Secant Slope: When two consecutive descending steps have no bounce (same
-         vx sign and both descending), computes slope over (x_t - x_{t-2}) / (y_t - y_{t-2}),
-         halving pixel-quantization slope error with zero post-bounce lag.
+    v14a (Isolated A/B test on v12):
+      - Identical to v12 (135.93 100-ep mean / 408 max) in every parameter and weight.
+      - Single isolated change: upward center-bias strengthened from (0.65 / 0.35)
+        to (0.55 * bx_f + 0.45 * 7.5).
     """
     obs = np.asarray(rgb_obs, dtype=np.uint8)
     playfield = obs[32:196, 8:152, :]  # shape (164, 144, 3)
@@ -175,21 +173,23 @@ def preprocess_obs(rgb_obs: np.ndarray, prev_state: dict = None):
     else:
         missed_count = 0
 
-    # v10: 2-step secant projection + quantized vy~=0 hold
     if bx_f is not None and by_f is not None and pbx_f is not None and pby_f is not None:
         vx1 = bx_f - pbx_f
         vy1 = by_f - pby_f
 
-        # Detect upward motion or horizontal bounce (sign flip in vx)
         moving_up = (vy1 < -0.05)
         vx_flipped = (last_vx is not None and abs(vx1) > 0.05 and (vx1 * last_vx < -0.02))
 
-        if moving_up or by_f >= 14.5:
+        if moving_up:
+            # Candidate A: stronger center-biased shadowing while moving upward (0.55 / 0.45)
+            target_x_f = 0.55 * bx_f + 0.45 * 7.5
+            new_last_target_x = None
+        elif by_f >= 14.5:
             target_x_f = bx_f
             new_last_target_x = None
         elif vy1 > 0.15:
-            # Check if we can use the 2-step secant (no bounce between t-2, t-1, and t)
             use_secant = False
+            first_after_bounce = (last_target_x is None)
             if (not held_flicker) and (p2bx_f is not None) and (p2by_f is not None):
                 vx_prev = pbx_f - p2bx_f
                 vy_prev = pby_f - p2by_f
@@ -200,14 +200,17 @@ def preprocess_obs(rgb_obs: np.ndarray, prev_state: dict = None):
             if use_secant:
                 vx_use = bx_f - p2bx_f
                 vy_use = by_f - p2by_f
+                slope_cap = 3.0
             else:
                 vx_use = vx1
                 vy_use = vy1
+                slope_cap = 1.5 if first_after_bounce else 3.0
 
-            target_x_f = _project_reflected_landing_x(bx_f, by_f, vx_use, vy_use, paddle_row=14.5)
+            target_x_f = _project_reflected_landing_x(
+                bx_f, by_f, vx_use, vy_use, paddle_row=14.5, max_slope=slope_cap
+            )
             new_last_target_x = target_x_f
         else:
-            # Quantized vy ~= 0 frame while descending (0 <= vy1 <= 0.15)
             if (last_target_x is not None) and (not vx_flipped):
                 target_x_f = last_target_x
                 new_last_target_x = last_target_x
@@ -256,7 +259,7 @@ def preprocess_obs(rgb_obs: np.ndarray, prev_state: dict = None):
 
 def build_weights() -> dict:
     """
-    Construct hand-authored MLP weights for ALE/Breakout-v5 (v11: v10 + 1.25-cell dead-zone (eliminates 2.5-cell ALE step limit-cycle oscillation)).
+    Construct hand-authored MLP weights for ALE/Breakout-v5 (v14a: exact v12 weights).
     Architecture: 1024 -> 64 (tanh) -> 32 (tanh) -> 4 (logits).
     """
     W1 = np.zeros((1024, 64), dtype=np.float32)
@@ -268,9 +271,6 @@ def build_weights() -> dict:
     W3 = np.zeros((32, 4), dtype=np.float32)
     b3 = np.zeros((4,), dtype=np.float32)
 
-    # =========================================================================
-    # HIDDEN LAYER 1 (64 units): Ultra-Linear Spatial & Hard-Saturated Gates
-    # =========================================================================
     pos_scale = 0.2
 
     for y in range(16):
@@ -278,32 +278,17 @@ def build_weights() -> dict:
         for x in range(16):
             x_norm = (x - 7.5) / 7.5
 
-            # Unit 0: exact continuous paddle_x (CH0)
             W1[cell_index(0, y, x), 0] = pos_scale * x_norm
-
-            # Unit 1: exact continuous target_x (CH2: reflected landing X when descending)
             W1[cell_index(2, y, x), 1] = pos_scale * x_norm
-
-            # Unit 2: exact continuous ball_y (CH2)
             W1[cell_index(2, y, x), 2] = pos_scale * y_norm
-
-            # Unit 3: has_ball boolean detector (CH2)
             W1[cell_index(2, y, x), 3] = 10.0
 
-            # Unit 5: Hard-saturated vy_down detector (CH2 & CH3 present AND dy >= -0.15 cells)
             W1[cell_index(2, y, x), 5] = 200.0 * y_norm + 200.0
             W1[cell_index(3, y, x), 5] = -200.0 * y_norm + 200.0
 
-            # Unit 8: has_trail boolean detector (CH3)
             W1[cell_index(3, y, x), 8] = 10.0
-
-            # Unit 9: is_ball_close (Catch Zone: y > 11.25 -> +1.0, else -1.0)
             W1[cell_index(2, y, x), 9] = 200.0 * (y - 11.25)
-
-            # Unit 10: pad_at_left_wall (CH0 at x < 1.25 -> +1.0, else -1.0)
             W1[cell_index(0, y, x), 10] = 200.0 * (1.25 - x)
-
-            # Unit 11: pad_at_right_wall (CH0 at x > 13.75 -> +1.0, else -1.0)
             W1[cell_index(0, y, x), 11] = 200.0 * (x - 13.75)
 
     b1[3] = -5.0
@@ -313,14 +298,11 @@ def build_weights() -> dict:
     b1[10] = -5.0
     b1[11] = -5.0
 
-    # =========================================================================
-    # HIDDEN LAYER 2 (32 units): Unbreachable Target-X Comparators + Wall Clamp
-    # =========================================================================
-    gate_w = 500.0        # 2 * gate_w = 1000.0 > max continuous signal (<= 150.0)
-    c_gain = 375.0        # 10.0 pre-activation per grid cell
-    dead_zone_far = 12.5  # 1.25 cells (2.50-cell window absorbs 1 full ALE frameskip=4 paddle jump)
-    dead_zone_near = 12.5 # 1.25 cells (holds NOOP cleanly without limit-cycle chatter)
-    dead_zone_up = 10.0   # 1.00 cell while shadowing upward ball
+    gate_w = 500.0
+    c_gain = 375.0
+    dead_zone_far = 12.5
+    dead_zone_near = 10.5
+    dead_zone_up = 12.5
 
     # Unit 0: Move_Right_Descending_Far
     W2[3, 0] = gate_w
@@ -400,23 +382,16 @@ def build_weights() -> dict:
     W2[0, 8] = c_gain
     b2[8] = -5.0 * gate_w - dead_zone_near
 
-    # =========================================================================
-    # OUTPUT LAYER (4 units): 0=NOOP, 1=FIRE, 2=RIGHT, 3=LEFT
-    # =========================================================================
     b3[0] = 2.0
-
-    # FIRE = +35.0 on launch, -15.0 in-play
     W3[6, 1] = 25.0
     b3[1] = 10.0
 
-    # RIGHT
     W3[0, 2] = 20.0
     W3[2, 2] = 20.0
     W3[4, 2] = 20.0
     W3[7, 2] = 20.0
     b3[2] = 78.0
 
-    # LEFT
     W3[1, 3] = 20.0
     W3[3, 3] = 20.0
     W3[5, 3] = 20.0
