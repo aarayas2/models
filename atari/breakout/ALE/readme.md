@@ -1,4 +1,6 @@
-# Hand-Authored Analytical Neural Policy for `ALE/Breakout-v5`
+# LLM handwritten RNN Weight Space Neural Network for `ALE/Breakout-v5`
+
+![Atari Breakout - Weight Space Neural Network](https://github.com/aarayas2/models/blob/main/atari/breakout/ALE/breakout_episode.gif)
 
 A zero-training, gradient-free neural network policy for **Atari Breakout (`ALE/Breakout-v5`)** achieving a **316.61 mean score** (and **428.0 max**) across 100 stochastic evaluation episodes under standard `frameskip=4` and `25%` sticky-action (`repeat_action_probability = 0.25`) dynamics.
 
