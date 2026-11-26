@@ -1,5 +1,23 @@
 # breakout_policy.py
+import json
+import os
 import numpy as np
+
+
+DEFAULT_WEIGHT_PARAMS = {
+    "pos_scale": 0.2,
+    "gate_w": 500.0,
+    "c_gain": 375.0,
+    "y_catch_row": 11.25,
+    "dead_zone_far": 12.3,
+    "dead_zone_near_shrunk": 10.3,
+    "dead_zone_near_wide": 11.3,
+    "dead_zone_up": 12.3,
+    "sprint_thresh": 22.0,
+    "w3_scale": 35.0,
+    "noop_logit": 6.0,
+    "noop_margin": 10.0,
+}
 
 
 def cell_index(c: int, y: int, x: int) -> int:
@@ -61,6 +79,12 @@ def _bilinear_centroid_16x16(mask: np.ndarray, default_y: float = None):
     return _splat_point_16x16(fx, fy), fx, fy
 
 
+def _reflect_x(raw_x: float) -> float:
+    """Triangle-wave reflection on [0.0, 15.0] (period = 30.0)."""
+    m = raw_x % 30.0
+    return float(m if m <= 15.0 else 30.0 - m)
+
+
 def _project_reflected_landing_x(
     bx_f: float,
     by_f: float,
@@ -81,18 +105,44 @@ def _project_reflected_landing_x(
         slope = float(np.clip(slope, -max_slope, max_slope))
 
     raw_x = bx_f + slope * (paddle_row - by_f)
-    # Triangle-wave reflection on [0.0, 15.0] (period = 30.0)
-    m = raw_x % 30.0
-    return float(m if m <= 15.0 else 30.0 - m)
+    return _reflect_x(raw_x)
+
+
+def _fit_ols_reflected_landing_x(
+    pts: list,
+    paddle_row: float = 14.5,
+    max_slope: float = 3.0,
+) -> float:
+    """
+    Closed-form Ordinary Least Squares (OLS) linear fit x(y) = mean_x + slope * (y - mean_y)
+    across all clean descending points in the current bounce-free segment.
+    Eliminates endpoint quantization noise compared to a 2-point secant.
+    """
+    xs = np.array([p[0] for p in pts], dtype=np.float64)
+    ys = np.array([p[1] for p in pts], dtype=np.float64)
+    my = float(np.mean(ys))
+    mx = float(np.mean(xs))
+    dy = ys - my
+    denom = float(np.dot(dy, dy))
+    if denom < 1e-4:
+        return float(xs[-1])
+
+    slope = float(np.dot(dy, xs - mx) / denom)
+    if abs(slope) > max_slope:
+        slope = float(np.clip(slope, -max_slope, max_slope))
+
+    raw_x = mx + slope * (paddle_row - my)
+    return _reflect_x(raw_x)
 
 
 def preprocess_obs(rgb_obs: np.ndarray, prev_state: dict = None):
     """
     Convert raw ALE RGB observation (210, 160, 3) into flattened (1024,) float32 vector.
-    v14a (Isolated A/B test on v12):
-      - Identical to v12 (135.93 100-ep mean / 408 max) in every parameter and weight.
-      - Single isolated change: upward center-bias strengthened from (0.65 / 0.35)
-        to (0.55 * bx_f + 0.45 * 7.5).
+    v27a (v26a Defensive Physics + Sharpened W3/W2 Weight Space + Subspace Tuner):
+      - Preserves v26a's proven defensive core: 8-point closed-form OLS descent fit,
+        wall-contact reflection hold, 0.55/0.45 upward shadow, 0.35 * pad_vx directional
+        sticky braking, high-altitude bounce dampening, and CH0 row-encoded paddle width
+        (row 15 = 16-px wide, row 14 = 8-px shrunk).
     """
     obs = np.asarray(rgb_obs, dtype=np.uint8)
     playfield = obs[32:196, 8:152, :]  # shape (164, 144, 3)
@@ -127,7 +177,17 @@ def preprocess_obs(rgb_obs: np.ndarray, prev_state: dict = None):
     ball_region = np.zeros_like(is_red_ball_paddle)
     ball_region[0:156, :] = ball_candidates & (~wide_red)
 
-    ch0_paddle, px_f, _ = _bilinear_centroid_16x16(paddle_region, default_y=15.0)
+    # Detect paddle pixel width (16 px wide -> row 15.0; 8 px shrunk -> row 14.0)
+    _, pad_xs = np.nonzero(paddle_region)
+    if len(pad_xs) > 0:
+        pad_width_px = int(pad_xs.max() - pad_xs.min() + 1)
+        is_wide_paddle = (pad_width_px >= 12)
+    else:
+        pad_width_px = 16
+        is_wide_paddle = True
+    pad_row_y = 15.0 if is_wide_paddle else 14.0
+
+    ch0_paddle, px_f, _ = _bilinear_centroid_16x16(paddle_region, default_y=pad_row_y)
     ch1_bricks = _max_pool_16x16(brick_region)
     raw_ball_grid, bx_f, by_f = _bilinear_centroid_16x16(ball_region)
 
@@ -135,16 +195,20 @@ def preprocess_obs(rgb_obs: np.ndarray, prev_state: dict = None):
         ch3_trail = np.zeros((16, 16), dtype=np.float32)
         pbx_f, pby_f = None, None
         p2bx_f, p2by_f = None, None
+        prev_px_f = None
         last_target_x = None
         last_vx = None
+        descent_pts = []
     else:
         ch3_trail = prev_state["ball_grid"].astype(np.float32).copy()
         pbx_f = prev_state.get("ball_x_f", None)
         pby_f = prev_state.get("ball_y_f", None)
         p2bx_f = prev_state.get("prev_ball_x_f", None)
         p2by_f = prev_state.get("prev_ball_y_f", None)
+        prev_px_f = prev_state.get("paddle_x_f", None)
         last_target_x = prev_state.get("last_target_x", None)
         last_vx = prev_state.get("last_vx", None)
+        descent_pts = list(prev_state.get("descent_pts", []))
 
     missed_count = 0 if prev_state is None else int(prev_state.get("missed_count", 0))
     held_flicker = False
@@ -156,7 +220,6 @@ def preprocess_obs(rgb_obs: np.ndarray, prev_state: dict = None):
             missed_count <= max_hold
             and prev_state is not None
             and np.sum(prev_state.get("ball_grid", 0)) > 0.5
-            and (prev_y is not None and prev_y < 13.0)
         ):
             held_flicker = True
             raw_ball_grid = prev_state["ball_grid"].astype(np.float32).copy()
@@ -170,6 +233,7 @@ def preprocess_obs(rgb_obs: np.ndarray, prev_state: dict = None):
         else:
             last_target_x = None
             last_vx = None
+            descent_pts = []
     else:
         missed_count = 0
 
@@ -179,44 +243,78 @@ def preprocess_obs(rgb_obs: np.ndarray, prev_state: dict = None):
 
         moving_up = (vy1 < -0.05)
         vx_flipped = (last_vx is not None and abs(vx1) > 0.05 and (vx1 * last_vx < -0.02))
+        near_side_wall = (bx_f < 1.2 or bx_f > 13.8)
 
         if moving_up:
-            # Candidate A: stronger center-biased shadowing while moving upward (0.55 / 0.45)
             target_x_f = 0.55 * bx_f + 0.45 * 7.5
             new_last_target_x = None
+            new_descent_pts = []
         elif by_f >= 14.5:
             target_x_f = bx_f
             new_last_target_x = None
+            new_descent_pts = []
+        elif near_side_wall and (last_target_x is not None):
+            target_x_f = last_target_x
+            new_last_target_x = last_target_x
+            new_descent_pts = []
         elif vy1 > 0.15:
-            use_secant = False
             first_after_bounce = (last_target_x is None)
-            if (not held_flicker) and (p2bx_f is not None) and (p2by_f is not None):
-                vx_prev = pbx_f - p2bx_f
-                vy_prev = pby_f - p2by_f
-                same_vx_dir = (vx1 * vx_prev >= -0.02)
-                if vy_prev >= -0.02 and (vy1 + vy_prev) > 0.25 and same_vx_dir:
-                    use_secant = True
-
-            if use_secant:
-                vx_use = bx_f - p2bx_f
-                vy_use = by_f - p2by_f
-                slope_cap = 3.0
+            if held_flicker or vx_flipped:
+                new_descent_pts = []
+            elif first_after_bounce:
+                new_descent_pts = [(bx_f, by_f)]
             else:
-                vx_use = vx1
-                vy_use = vy1
-                slope_cap = 1.5 if first_after_bounce else 3.0
+                new_descent_pts = list(descent_pts)
+                if len(new_descent_pts) == 0:
+                    new_descent_pts.append((pbx_f, pby_f))
+                if len(new_descent_pts) >= 2:
+                    win_vx = new_descent_pts[-1][0] - new_descent_pts[0][0]
+                    if abs(vx1) > 0.05 and abs(win_vx) > 0.05 and (vx1 * win_vx < -0.02):
+                        new_descent_pts = [(pbx_f, pby_f)]
+                new_descent_pts.append((bx_f, by_f))
+                if len(new_descent_pts) > 8:
+                    new_descent_pts = new_descent_pts[-8:]
 
-            target_x_f = _project_reflected_landing_x(
-                bx_f, by_f, vx_use, vy_use, paddle_row=14.5, max_slope=slope_cap
+            use_window = (
+                (not held_flicker)
+                and (not first_after_bounce)
+                and len(new_descent_pts) >= 2
+                and (by_f - new_descent_pts[0][1]) > 0.25
             )
+
+            if use_window:
+                if len(new_descent_pts) >= 3:
+                    target_x_f = _fit_ols_reflected_landing_x(
+                        new_descent_pts, paddle_row=14.5, max_slope=3.0
+                    )
+                else:
+                    vx_use = bx_f - new_descent_pts[0][0]
+                    vy_use = by_f - new_descent_pts[0][1]
+                    target_x_f = _project_reflected_landing_x(
+                        bx_f, by_f, vx_use, vy_use, paddle_row=14.5, max_slope=3.0
+                    )
+            else:
+                if first_after_bounce and vy1 < 0.45:
+                    slope_cap = 0.85
+                elif first_after_bounce and by_f < 8.5:
+                    slope_cap = 1.0
+                elif first_after_bounce:
+                    slope_cap = 1.5
+                else:
+                    slope_cap = 3.0
+                target_x_f = _project_reflected_landing_x(
+                    bx_f, by_f, vx1, vy1, paddle_row=14.5, max_slope=slope_cap
+                )
             new_last_target_x = target_x_f
         else:
             if (last_target_x is not None) and (not vx_flipped):
                 target_x_f = last_target_x
                 new_last_target_x = last_target_x
+                new_descent_pts = list(descent_pts)
             else:
-                target_x_f = bx_f
+                target_x_f = 0.55 * bx_f + 0.45 * 7.5
                 new_last_target_x = None
+                new_descent_pts = []
 
         if abs(vx1) > 0.05:
             new_last_vx = vx1
@@ -230,7 +328,23 @@ def preprocess_obs(rgb_obs: np.ndarray, prev_state: dict = None):
         target_x_f = bx_f
         new_last_target_x = None
         new_last_vx = None
+        new_descent_pts = []
         ch2_ball = raw_ball_grid
+
+    if px_f is not None and prev_px_f is not None and target_x_f is not None:
+        pad_vx = float(np.clip(px_f - prev_px_f, -3.0, 3.0))
+        err_to_target = target_x_f - px_f
+        if err_to_target * pad_vx > 0.0:
+            brake_shift = 0.35 * pad_vx
+            if abs(brake_shift) > abs(err_to_target):
+                eff_px_f = float(np.clip(target_x_f, 0.0, 15.0))
+            else:
+                eff_px_f = float(np.clip(px_f + brake_shift, 0.0, 15.0))
+        else:
+            eff_px_f = px_f
+        ch0_paddle = _splat_point_16x16(eff_px_f, pad_row_y)
+    else:
+        eff_px_f = px_f
 
     new_prev_state = {
         "ball_grid": raw_ball_grid.copy(),
@@ -242,8 +356,13 @@ def preprocess_obs(rgb_obs: np.ndarray, prev_state: dict = None):
         "prev_ball_y_f": pby_f,
         "prev2_ball_x_f": p2bx_f,
         "prev2_ball_y_f": p2by_f,
+        "paddle_x_f": px_f,
+        "eff_paddle_x_f": eff_px_f,
+        "paddle_width_px": pad_width_px,
+        "is_wide_paddle": is_wide_paddle,
         "last_target_x": new_last_target_x,
         "last_vx": new_last_vx,
+        "descent_pts": new_descent_pts,
         "target_x_f": target_x_f,
         "ball_x": int(round(bx_f)) if bx_f is not None else None,
         "ball_y": int(round(by_f)) if by_f is not None else None,
@@ -257,11 +376,42 @@ def preprocess_obs(rgb_obs: np.ndarray, prev_state: dict = None):
     return obs_flat, new_prev_state
 
 
-def build_weights() -> dict:
+def build_weights(params: dict = None) -> dict:
     """
-    Construct hand-authored MLP weights for ALE/Breakout-v5 (v14a: exact v12 weights).
-    Architecture: 1024 -> 64 (tanh) -> 32 (tanh) -> 4 (logits).
+    Construct hand-authored MLP weights for ALE/Breakout-v5 (v27a).
+    Architecture: 1024 -> 64 (tanh) -> 32 (tanh) -> 4 (logits) [67,812 params].
+
+    Weight-Space Upgrades over v26a:
+      1. Sharpened W3 Logit Margins (Eliminates 3.53% Stationary Softmax Twitch):
+         - Increases W3 directional weights from 20.0 -> 35.0 and sets NOOP margin
+           to +10.0 logits ([+6.0, -24.0, -4.0, -4.0] when parked dead-center).
+         - Drops unprovoked stationary softmax twitching from 3.53%/step (30.2% per
+           10-step wait) down to 0.009%/step (390x cleaner), and doubles boundary slope.
+      2. 2-Stage Nonlinear W2 Outer-Sprint Units (H2[11, 12]):
+         - Adds steeper outer-sprint units (2x c_gain = 750.0, active beyond sprint_thresh
+           = 2.2 cells off-target) so cross-screen chases saturate immediately while inner
+           dead-zone transitions stay smooth and controlled.
+      3. Parameterized Subspace Interface (params=dict):
+         - Exposes all structural weight scalars cleanly for gradient-free calibration
+           via tune_weights.py.
     """
+    cfg = dict(DEFAULT_WEIGHT_PARAMS)
+    if params is not None:
+        cfg.update(params)
+
+    pos_scale = float(cfg["pos_scale"])
+    gate_w = float(cfg["gate_w"])
+    c_gain = float(cfg["c_gain"])
+    y_catch_row = float(cfg["y_catch_row"])
+    dead_zone_far = float(cfg["dead_zone_far"])
+    dead_zone_near_shrunk = float(cfg["dead_zone_near_shrunk"])
+    dead_zone_near_wide = float(cfg["dead_zone_near_wide"])
+    dead_zone_up = float(cfg["dead_zone_up"])
+    sprint_thresh = float(cfg["sprint_thresh"])
+    w3_scale = float(cfg["w3_scale"])
+    noop_logit = float(cfg["noop_logit"])
+    noop_margin = float(cfg["noop_margin"])
+
     W1 = np.zeros((1024, 64), dtype=np.float32)
     b1 = np.zeros((64,), dtype=np.float32)
 
@@ -270,8 +420,6 @@ def build_weights() -> dict:
 
     W3 = np.zeros((32, 4), dtype=np.float32)
     b3 = np.zeros((4,), dtype=np.float32)
-
-    pos_scale = 0.2
 
     for y in range(16):
         y_norm = (y - 7.5) / 7.5
@@ -287,9 +435,15 @@ def build_weights() -> dict:
             W1[cell_index(3, y, x), 5] = -200.0 * y_norm + 200.0
 
             W1[cell_index(3, y, x), 8] = 10.0
-            W1[cell_index(2, y, x), 9] = 200.0 * (y - 11.25)
+            W1[cell_index(2, y, x), 9] = 200.0 * (y - y_catch_row)
             W1[cell_index(0, y, x), 10] = 200.0 * (1.25 - x)
             W1[cell_index(0, y, x), 11] = 200.0 * (x - 13.75)
+
+            # Paddle-width regime detector (H1 Unit 15): row 15 = wide (+1), row 14 = shrunk (-1)
+            if y == 15:
+                W1[cell_index(0, y, x), 15] = 10.0
+            elif y == 14:
+                W1[cell_index(0, y, x), 15] = -10.0
 
     b1[3] = -5.0
     b1[5] = -395.0
@@ -297,12 +451,7 @@ def build_weights() -> dict:
     b1[9] = -5.0
     b1[10] = -5.0
     b1[11] = -5.0
-
-    gate_w = 500.0
-    c_gain = 375.0
-    dead_zone_far = 12.5
-    dead_zone_near = 10.5
-    dead_zone_up = 12.5
+    b1[15] = 0.0
 
     # Unit 0: Move_Right_Descending_Far
     W2[3, 0] = gate_w
@@ -362,41 +511,82 @@ def build_weights() -> dict:
     W2[3, 6] = -20.0
     b2[6] = 0.0
 
-    # Unit 7: Move_Right_CatchZone
+    # Unit 7: Move_Right_CatchZone_Shrunk (8-px paddle: H1[15] = -1)
     W2[3, 7] = gate_w
     W2[5, 7] = gate_w
     W2[8, 7] = gate_w
     W2[9, 7] = gate_w
     W2[11, 7] = -gate_w
+    W2[15, 7] = -gate_w
     W2[1, 7] = c_gain
     W2[0, 7] = -c_gain
-    b2[7] = -5.0 * gate_w - dead_zone_near
+    b2[7] = -6.0 * gate_w - dead_zone_near_shrunk
 
-    # Unit 8: Move_Left_CatchZone
+    # Unit 8: Move_Left_CatchZone_Shrunk (8-px paddle: H1[15] = -1)
     W2[3, 8] = gate_w
     W2[5, 8] = gate_w
     W2[8, 8] = gate_w
     W2[9, 8] = gate_w
     W2[10, 8] = -gate_w
+    W2[15, 8] = -gate_w
     W2[1, 8] = -c_gain
     W2[0, 8] = c_gain
-    b2[8] = -5.0 * gate_w - dead_zone_near
+    b2[8] = -6.0 * gate_w - dead_zone_near_shrunk
 
-    b3[0] = 2.0
-    W3[6, 1] = 25.0
-    b3[1] = 10.0
+    # Unit 9: Move_Right_CatchZone_Wide (16-px paddle: H1[15] = +1)
+    W2[3, 9] = gate_w
+    W2[5, 9] = gate_w
+    W2[8, 9] = gate_w
+    W2[9, 9] = gate_w
+    W2[11, 9] = -gate_w
+    W2[15, 9] = gate_w
+    W2[1, 9] = c_gain
+    W2[0, 9] = -c_gain
+    b2[9] = -6.0 * gate_w - dead_zone_near_wide
 
-    W3[0, 2] = 20.0
-    W3[2, 2] = 20.0
-    W3[4, 2] = 20.0
-    W3[7, 2] = 20.0
-    b3[2] = 78.0
+    # Unit 10: Move_Left_CatchZone_Wide (16-px paddle: H1[15] = +1)
+    W2[3, 10] = gate_w
+    W2[5, 10] = gate_w
+    W2[8, 10] = gate_w
+    W2[9, 10] = gate_w
+    W2[10, 10] = -gate_w
+    W2[15, 10] = gate_w
+    W2[1, 10] = -c_gain
+    W2[0, 10] = c_gain
+    b2[10] = -6.0 * gate_w - dead_zone_near_wide
 
-    W3[1, 3] = 20.0
-    W3[3, 3] = 20.0
-    W3[5, 3] = 20.0
-    W3[8, 3] = 20.0
-    b3[3] = 78.0
+    # Unit 11: Outer_Sprint_Right (2x steep gain beyond sprint_thresh, ball visible & not at right wall)
+    sprint_gain = 2.0 * c_gain
+    W2[3, 11] = gate_w
+    W2[11, 11] = -gate_w
+    W2[1, 11] = sprint_gain
+    W2[0, 11] = -sprint_gain
+    b2[11] = -2.0 * gate_w - 2.0 * sprint_thresh
+
+    # Unit 12: Outer_Sprint_Left (2x steep gain beyond sprint_thresh, ball visible & not at left wall)
+    W2[3, 12] = gate_w
+    W2[10, 12] = -gate_w
+    W2[1, 12] = -sprint_gain
+    W2[0, 12] = sprint_gain
+    b2[12] = -2.0 * gate_w - 2.0 * sprint_thresh
+
+    # Output Layer W3/b3 (6 H2 units per direction)
+    # All 6 inactive (-1): -6 * w3_scale + b3_dir = noop_logit - noop_margin (-4.0 vs NOOP +6.0)
+    # 1 active (+1):       +2 * w3_scale + (noop_logit - noop_margin) = +66.0 vs NOOP +6.0
+    # 2 active (sprint):   +4 * w3_scale + (noop_logit - noop_margin) = +136.0 vs NOOP +6.0
+    b3[0] = noop_logit
+    W3[6, 1] = 40.0
+    b3[1] = 16.0
+
+    b3_dir = 6.0 * w3_scale + (noop_logit - noop_margin)
+
+    for u in (0, 2, 4, 7, 9, 11):
+        W3[u, 2] = w3_scale
+    b3[2] = b3_dir
+
+    for u in (1, 3, 5, 8, 10, 12):
+        W3[u, 3] = w3_scale
+    b3[3] = b3_dir
 
     return {
         "W1": W1,
