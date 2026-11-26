@@ -1,4 +1,4 @@
-# LLM handwritten RNN Weight Space Neural Network for `ALE/Breakout-v5`
+# Gemini Neon LLM handwritten RNN Weight Space Neural Network (no training) for `ALE/Breakout-v5`
 
 ![Atari Breakout - Weight Space Neural Network](https://github.com/aarayas2/models/blob/main/atari/breakout/ALE/breakout_episode.gif)
 
@@ -10,7 +10,7 @@ All **67,812 parameters** (`2,672` nonzero `float32` weights) of the `1024 -> 64
 
 ## Performance Progression Across Development Stages
 
-Rather than training weights from scratch, performance was built systematically across seven architectural stages—each solving a specific perceptual, physical, or decision-boundary bottleneck:
+Rather than training weights from scratch, performance was built systematically across eight iterative stages—each testing a specific perceptual, physical, recurrent, or decision-boundary hypothesis:
 
 | Stage | Milestone & Core Breakthrough | 100-Ep Mean Score | Key Highlights |
 | :--- | :--- | :---: | :--- |
@@ -19,10 +19,11 @@ Rather than training weights from scratch, performance was built systematically 
 | **Stage 3** | **Wall-Reflected Trajectory Projection & Upward Shadowing** | `189.32` | Added triangle-wave wall-reflection landing projection (`[0.0, 15.0]`), wall-contact reflection holds, brick-occlusion flicker holds, and center-biased upward shadowing (`0.55 * ball_x + 0.45 * 7.5`). |
 | **Stage 4** | **Closed-Form OLS Descent Fit & Brick-Bounce Guard** | `209.56` | Replaced 2-point velocity secants with an 8-point closed-form Ordinary Least Squares (OLS) linear fit $x(y) = \bar{x} + m(y - \bar{y})$ and added partial-cancellation slope caps for `frameskip=4` brick rebounds. |
 | **Stage 5** | **Target-Aware Directional Sticky-Action Braking** | `209.56` *(stabilized)* | Added `0.35 * pad_vx` directional braking lookahead strictly when moving *toward* `target_x` (clamped never to cross target), neutralizing `25%` sticky-action overshoots without overshoot ping-pong. |
-| **Stage 6** | **Paddle-Width Regime Switching (`16 px` vs. `8 px`)** | `208.21` *(30 eps $\ge 300$)* | Encoded paddle width into `CH0` row parity (`row 15` wide vs. `row 14` shrunk) so `W1 -> W2` switches dynamically between wide-paddle and narrow-paddle catch-zone dead-zones. |
-| **Stage 7** | **Sharpened `W3` Logit Margins & 2-Stage Outer-Sprint `W2` Units** | **`316.61`** | Eliminated `3.53%/step` unprovoked stationary `softmax` twitching (`0.0091%/step` after sharpening `W3` to `35.0` and `NOOP` margin to `+10.0`) and added `2x`-gain outer-sprint `H2` units (`+136.0` logits beyond `2.2` cells). |
+| **Stage 6** | **Elman RNN Hidden-State Recurrence Ablation (`W_h`)** | `173.25` *(rolled back)* | Tested adding a `64 × 64` recurrent matrix `W_h` feeding `h1_{t-1}` back into `h1_t` (`tanh(x_t W1 + h1_{t-1} W_h + b1)`) to compute paddle velocity and sticky braking internally. Rolled back in favor of Stage 5's clamped lookahead (see *Ablations* below). |
+| **Stage 7** | **Paddle-Width Regime Switching (`16 px` vs. `8 px`)** | `208.21` *(30 eps $\ge 300$)* | Encoded paddle width into `CH0` row parity (`row 15` wide vs. `row 14` shrunk) so `W1 -> W2` switches dynamically between wide-paddle and narrow-paddle catch-zone dead-zones. |
+| **Stage 8** | **Sharpened `W3` Logit Margins & 2-Stage Outer-Sprint `W2` Units** | **`316.61`** | Eliminated `3.53%/step` unprovoked stationary `softmax` twitching (`0.0091%/step` after sharpening `W3` to `35.0` and `NOOP` margin to `+10.0`) and added `2x`-gain outer-sprint `H2` units (`+136.0` logits beyond `2.2` cells). |
 
-### Final 100-Episode Benchmark Summary (Stage 7 Champion)
+### Final 100-Episode Benchmark Summary (Stage 8 Champion)
 * **Mean Score:** `316.61`
 * **Peak Score:** `428.0`
 * **High-Score Consistency:** `74 / 100` episodes $\ge 300$ points; `12 / 100` episodes $\ge 400$ points; `0` zero-point episodes
@@ -48,6 +49,15 @@ Raw `210 × 160 × 3` RGB frames are cropped to the `164 × 144` playfield and e
   * `Units 7–10`: Regime-switched near-paddle Catch-Zone controllers (shrunk vs. wide)
   * `Units 11–12`: 2-stage outer-sprint units (`2x` proportional gain beyond `2.2` cells off-target)
 * **Output Layer (`W3`, `b3`):** Maps active behavioral units to action logits `[NOOP, FIRE, RIGHT, LEFT]` with a `+10.0` stationary `NOOP` margin (`[+6.0, -24.0, -4.0, -4.0]` when parked) so stochastic `softmax` sampling remains rock-steady during waits and decisive during chases.
+
+---
+
+## Architectural Ablations & Lessons Learned
+
+* **Why Stateless MLP + Clamped Braking (`316.61`) Beat Elman RNN Recurrence (`173.25`):**
+  In Stage 6, we added a `64 × 64` recurrent matrix `W_h` feeding `h1_{t-1}` back into `h1_t` so the network could compute `pad_vx = x_t - x_{t-1}` and apply sticky-action braking inside `W2`. While the recurrent memory worked cleanly in unit tests, 100-episode evaluation dropped from `209.56` to `173.25` because a linear recurrent subtraction `x_t - x_{t-1}` applies braking *unconditionally*—even when the paddle is already reversing away from `target_x` or within `0.35 * pad_vx` of bullseye, causing zero-crossing oscillation. Keeping the feedforward `1024 -> 64 -> 32 -> 4` MLP with target-clamped lookahead eliminated overshoot ping-pong and enabled Stage 8's jump to `316.61`.
+* **Why `CH1` Offensive Edge-Aiming Underperformed Defensive Centering:**
+  Adding `CH1` brick-column density biases in `W1/W2` to deliberately aim for side tunnels (`165.61`–`206.19`) increased miss risk on the 8-pixel shrunk paddle under `25%` sticky actions. Pure defensive centering paired with sharp `W3` logit margins (`0.0091%` stationary twitch rate) yielded substantially higher survival and full-rack clears.
 
 ---
 
